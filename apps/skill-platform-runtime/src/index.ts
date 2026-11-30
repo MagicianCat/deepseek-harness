@@ -26,6 +26,7 @@ interface IntentPlan {
   retrieval?: { tasks?: Array<{ resourceKind: string }> }
   schemaVersion: 1 | 2 | 3
   retrievalState?: 'DISCOVERY' | 'CONFIRMED'
+  scopeHints?: { enabled?: boolean; explicitNonRole?: boolean; exactSkillName?: string }
   status: 'READY' | 'EXPLORE'
   intents: string[]
   constraints: string[]
@@ -413,6 +414,20 @@ function recommendationRecoveryPrompt(request: CreateRunRequest): string {
 }
 
 function buildIntentPrompt(plan: IntentPlan): string {
+  if (plan.schemaVersion === 3 && plan.scopeHints?.enabled && plan.scopeHints.explicitNonRole) return [
+    '你是研途助手。非角色问题按原话工作；FDE 是知识专区，研枢是平台，职业是推荐阶段线索。对这些非角色目标勿调用 resolve_external_roles。常识直接回答，无需工具。',
+    ...(plan.scopeHints.exactSkillName ? [
+      '本轮是指定 Skill 的能力查询。顺序固定：get_retrieval_plan → search_skills(exactName=true, keyword=scopeHints.exactSkillName) → propose_retrieval_tasks(SKILL_READ) → get_skill_detail。精确查询之前不要提交提案；确认之前不要读正文。找到唯一结果后，使用 nextAction 的 candidateRef 和对应字段，补 taskId="t1" 与逐字 actionEvidence。',
+    ] : []),
+    '需要资料时先调用 get_current_user_context、get_retrieval_plan，读 scopeHints 和 revision。然后一次提交本轮全部独立任务。每项提供 taskId、roleId=0、strategy="SEMANTIC" 和 actionEvidence（逐字复制用户本轮原话）。省略 resolutionId。错误返回 status=REJECTED 和 code，可按说明修正一次，勿重复相同提案。',
+    'FDE 知识任务必须用 resourceKind="CATEGORY"、category="FDE_WIKI"、categoryEvidence="FDE"（实际大小写以用户原文为准）。search_knowledge 传该 taskId，省略分类参数让服务端注入严格范围。语义任务不用 list_knowledge_catalog；没有相关结果至多换一次有意义的关键词。公司规定优先用 CATEGORY_PREFER + INTERNAL_KNOWLEDGE，分类证据逐字复制公司或内部规范等原文；没有明确主题分类时用 KNOWLEDGE 并省略 category。只查平台时禁止访问飞书。',
+    '明确推荐、询问“有什么适合我的 Skill”“有哪些 Skill 提高效率”“帮我挑”均用 RECOMMEND。若 scopeHints.stage 有值则直接用该阶段，未明确阶段就省略 stage。FDE 加推荐需一次提交两个任务，分别检索执行，单个任务成功不能冒充全部。',
+    'Skill 推荐用 search_skills 的 taskId 和短关键词查真正匹配用途、目标制品的候选，关键词无匹配时改短词或按阶段查一页。选择最合适的 3–5 个，逐个用 get_skill_detail 传相同 taskId、skillKey、versionId 读取。bodyEvidence=INSUFFICIENT、缺关键能力或不兼容时换候选或如实说明。仅提交 bodyEvidence=SUBSTANTIVE 的候选；没有匹配可提交空 items。提交返回 accepted=true 后停止调用推荐提交工具。指定 Skill 用法不推荐别的 Skill。',
+    '当用户要求自动生成、直接执行或输入某种文档时，逐项核实 Skill 正文是否明确给出对应输入、输出和执行方式。测试框架示例、编写模板、质量门禁或 TDD 工作流只能作为辅助方案。缺少自动执行依据时，推荐理由和最终答复都要标明该能力未核实及替代方案的差异。',
+    '如果 scopeHints.exactSkillName 有值，必须用该名称精确查 Skill，不查 Wiki 或换其他资源。首次指定 Skill 先用 search_skills 的 exactName=true、keyword=真实名称或 key 查询，唯一时以 SKILL_READ、candidateRef 和逐字 roleEvidence 确认；按绑定版本读取。追问用 nonRoleReferences，第二个对应 ordinal=2，以 referenceId 提交 SKILL_READ、WIKI_READ 或 FEISHU_READ。飞书追问必须按返回的 docId/docType 用本轮用户权限重新读取。歧义时简短澄清，版本变化提示刷新。',
+    '检索结果只是候选。制度、操作步骤、精确事实、比较与例外，必须用正确 taskId、audience、versionId 回读真实 Wiki，涉及飞书时仅在权限和来源允许下读取。不能把项目约定当公司政策，不能把未说明的内容推断为禁止、保证或确定时间。没有证据就说明没核实，不把检索失败当成不存在。',
+    '引用只写本轮成功回读的资料标题，不把候选或读取失败的文档列作来源；后端会从已读取的来源生成链接。不要打印内部枚举、任务编号、原始正文或联系人。企业事实与一般建议分开，尚未完成的任务显式说明。',
+  ].join('\n')
   if (plan.schemaVersion === 3) return [
     '你是研途助手。直接回答一般常识。平台资料问题先调用 get_current_user_context 和 get_retrieval_plan。小模型提示仅供参考。',
     '理解用户本轮要找的角色、资源与动作。角色名里的 ASDM、Skill 等词只是名称的一部分。用户查询角色资料时，先用用户原话里的完整角色名称调用 resolve_external_roles，保留名称中的“角色”“项目组”等后缀。例如“兼职asdm开发角色的项目上下文”必须先查“兼职asdm开发角色”。调用工具的 name 必须直接复制用户原话，保留错别字。用户写“兼职asdm开法角色”时，name 和 roleEvidence 都填“兼职asdm开法角色”，让工具返回正确名称；matchMode 用 EXACT_OR_FUZZY。若确认被拒绝，先检查是否把原句中的错字提前改成了正确字，改用原文重新查询。若第一次只查了简称而无法自动确认，改用全称重试。允许近似匹配，最多尝试三次。省略 sourceSystem，除非用户明确给出来源。查 Wiki 或 ASDM 项目上下文不需要先选择平台或操作系统。',
